@@ -1,0 +1,112 @@
+parametric_comparison_cld <- function(data,
+                                      value_col  = "Value",
+                                      group_col  = "Group",
+                                      posthoc_method = "tukey",
+                                      threshold  = 0.05,
+                                      label_pos_factor = 1.05,
+                                      return_label_positions = TRUE,
+                                      excel_path = "parametric_emmeans_results.xlsx") {
+  # Load required packages
+  pkgs <- c("dplyr", "emmeans", "multcompView", "writexl", "car")
+  invisible(lapply(pkgs, function(pkg) {
+    if (!requireNamespace(pkg, quietly = TRUE))
+      stop(sprintf("Please install the '%s' package.", pkg))
+  }))
+  library(dplyr)
+  library(emmeans)
+  library(multcompView)
+  library(writexl)
+  library(car)
+  
+  # Ensure group column is a factor
+  data <- data %>% mutate(!!group_col := as.factor(.data[[group_col]]))
+  
+  # Remove rows with NA in value_col
+  data <- data %>% filter(!is.na(.data[[value_col]]))
+  
+  # 1. Fit linear model
+  lm_formula <- as.formula(paste(value_col, "~", group_col))
+  lm_model   <- lm(lm_formula, data = data)
+  
+  # 2. Normality test on residuals
+  normality_sw <- shapiro.test(residuals(lm_model))
+  
+  # 3. Levene's test for homogeneity of variances
+  levene_test <- car::leveneTest(lm_formula, data = data)
+  
+  # 4. ANOVA
+  anova_res <- anova(lm_model)
+  
+  # 5. emmeans and pairwise comparisons
+  emm <- emmeans(lm_model, specs = as.formula(paste("~", group_col)))
+  pw <- contrast(emm, method = posthoc_method)
+  pw_df <- as.data.frame(pw)
+  
+  # 6. CLD letters (robust)
+  cld_df <- multcomp::cld(emm, alpha = threshold, Letters = letters, adjust = posthoc_method)
+  cld_df <- cld_df %>%
+    rename(group = !!group_col, label = .group) %>%
+    mutate(label = trimws(label)) %>%  # <-- removes extra spaces
+    as.data.frame()
+  
+  # 7. Compute mean ± SD for each group
+  mean_values <- data %>%
+    group_by(.data[[group_col]]) %>%
+    summarise(mean = mean(.data[[value_col]], na.rm = TRUE),
+              sd   = sd(.data[[value_col]], na.rm = TRUE),
+              .groups = "drop")
+  
+  # 8. Label y-positions for plotting (using maximum value per group)
+  if (return_label_positions) {
+    max_values <- data %>%
+      group_by(.data[[group_col]]) %>%
+      summarise(y = max(.data[[value_col]], na.rm = TRUE) * label_pos_factor,
+                .groups = "drop")
+    
+    label_df <- max_values %>%
+      left_join(cld_df, by = setNames("group", group_col))
+  } else {
+    label_df <- cld_df
+  }
+  
+  # 9. Effect size (eta squared)
+  ss_total <- sum(anova_res$`Sum Sq`)
+  eta_sq <- anova_res$`Sum Sq`[1] / ss_total
+  
+  # 10. Export to Excel
+  if (!is.null(excel_path)) {
+    normality_df <- data.frame(
+      method = normality_sw$method,
+      W = unname(normality_sw$statistic),
+      p_value = normality_sw$p.value
+    )
+    levene_df <- as.data.frame(levene_test)
+    anova_df <- as.data.frame(anova_res)
+    
+    write_xlsx(
+      list(
+        "Normality Test" = normality_df,
+        "Levene Test" = levene_df,
+        "ANOVA" = anova_df,
+        "Pairwise Comparisons" = pw_df,
+        "Effect Size (eta_sq)" = data.frame(effect = "eta_sq", value = eta_sq),
+        "Mean_SD" = mean_values,
+        "CLD Labels" = label_df
+      ),
+      path = excel_path
+    )
+  }
+  
+  # 11. Return results
+  list(
+    normality_test   = normality_sw,
+    levene_test      = levene_test,
+    anova            = anova_res,
+    pairwise_results = pw_df,
+    effect_size      = eta_sq,
+    mean_sd          = mean_values,
+    cld_letters      = cld_df,
+    label_data       = label_df,
+    emmeans_results  = emm
+  )
+}

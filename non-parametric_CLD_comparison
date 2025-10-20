@@ -1,0 +1,162 @@
+wilcoxon_comparison_cld_labels_latest <- function(data,
+                                                 value_col  = "Value",
+                                                 group_col  = "Group",
+                                                 p_adjust_method = "BH",
+                                                 threshold  = 0.05,
+                                                 label_pos_factor = 1.05,
+                                                 return_label_positions = TRUE,
+                                                 excel_path = "stats_results.xlsx") {
+  #  Load required packages 
+  pkgs <- c("dplyr", "multcompView", "writexl")
+  invisible(lapply(pkgs, function(pkg) {
+    if (!requireNamespace(pkg, quietly = TRUE))
+      stop(sprintf("Please install the '%s' package.", pkg))
+  }))
+  library(dplyr)
+  library(multcompView)
+  library(writexl)
+  
+  # 1. Normality test on residuals of one‑way ANOVA model 
+  lm_formula   <- reformulate(group_col, response = value_col)
+  lm_model     <- lm(lm_formula, data = data)
+  normality_sw <- shapiro.test(residuals(lm_model))
+  
+  # 2. Kruskal–Wallis test 
+  kw_test <- kruskal.test(lm_formula, data = data)
+  
+  # 3. Pairwise Wilcoxon tests and p-values matrix
+  pw_test <- pairwise.wilcox.test(data[[value_col]],
+                                  data[[group_col]],
+                                  p.adjust.method = p_adjust_method)
+  p_mat <- pw_test$p.value
+  
+  # 4. Full symmetric p‑value matrix 
+  group_levels <- levels(as.factor(data[[group_col]]))
+  full_mat <- matrix(1,
+                     nrow = length(group_levels),
+                     ncol = length(group_levels),
+                     dimnames = list(group_levels, group_levels))
+  for (i in seq_len(nrow(p_mat))) {
+    for (j in seq_len(ncol(p_mat))) {
+      g1 <- rownames(p_mat)[i]
+      g2 <- colnames(p_mat)[j]
+      if (g1 %in% rownames(full_mat) && g2 %in% colnames(full_mat)) {
+        full_mat[g1, g2] <- p_mat[i, j]
+        full_mat[g2, g1] <- p_mat[i, j]
+      }
+    }
+  }
+  
+  # Replace NA/NaN p-values with 1 so multcompLetters() won’t fail
+  if (any(is.na(full_mat) | is.nan(full_mat))) {
+    warning("NA/NaN p-values found in pairwise comparisons; replaced with 1")
+    full_mat[is.na(full_mat) | is.nan(full_mat)] <- 1
+  }
+  
+  # 5. Effect sizes
+  get_effect_size_r <- function(x, y) {
+    test <- wilcox.test(x, y, exact = FALSE, correct = TRUE)
+    n1 <- length(x)
+    n2 <- length(y)
+    N <- n1 + n2
+    W <- test$statistic
+    mu_W <- n1 * n2 / 2
+    sigma_W <- sqrt(n1 * n2 * (n1 + n2 + 1) / 12)
+    cc <- 0.5
+    Z <- ifelse(W > mu_W,
+                (W - mu_W - cc) / sigma_W,
+                (W - mu_W + cc) / sigma_W)
+    r <- abs(Z) / sqrt(N)
+    return(r)
+  }
+  
+  effect_size_mat <- matrix(NA,
+                            nrow = length(group_levels),
+                            ncol = length(group_levels),
+                            dimnames = list(group_levels, group_levels))
+  
+  for (i in seq_along(group_levels)) {
+    for (j in seq_along(group_levels)) {
+      if (i == j) {
+        effect_size_mat[i, j] <- NA
+      } else if (i < j) {
+        group1 <- group_levels[i]
+        group2 <- group_levels[j]
+        x <- data[[value_col]][data[[group_col]] == group1]
+        y <- data[[value_col]][data[[group_col]] == group2]
+        effect_size_mat[i, j] <- get_effect_size_r(x, y)
+        effect_size_mat[j, i] <- effect_size_mat[i, j]
+      }
+    }
+  }
+  
+  # 6. CLD letters 
+  cld <- multcompLetters(full_mat, threshold = threshold)
+  label_df <- data.frame(group = names(cld$Letters),
+                         label = cld$Letters,
+                         stringsAsFactors = FALSE)
+  
+  # 7. Median values
+  median_values <- data %>%
+    group_by(.data[[group_col]]) %>%
+    summarise(median = median(.data[[value_col]], na.rm = TRUE), .groups = "drop") %>%
+    tibble::deframe()
+  
+  # 8. Label y-positions
+  if (return_label_positions) {
+    label_df <- data %>%
+      group_by(.data[[group_col]]) %>%
+      summarise(y = max(.data[[value_col]], na.rm = TRUE) * label_pos_factor,
+                .groups = "drop") %>%
+      left_join(label_df, by = setNames("group", group_col))
+  }
+  
+  # 9. Export results to Excel if requested
+  if (!is.null(excel_path)) {
+    normality_df <- data.frame(
+      method = normality_sw$method,
+      W = unname(normality_sw$statistic),
+      p_value = normality_sw$p.value
+    )
+    kruskal_df <- data.frame(
+      method = kw_test$method,
+      chi_sq = unname(kw_test$statistic),
+      df = unname(kw_test$parameter),
+      p_value = kw_test$p.value
+    )
+    pairwise_pvalues_df <- as.data.frame(as.table(full_mat))
+    colnames(pairwise_pvalues_df) <- c("Group1", "Group2", "p_value")
+    
+    effect_sizes_df <- as.data.frame(as.table(effect_size_mat))
+    colnames(effect_sizes_df) <- c("Group1", "Group2", "effect_size")
+    
+    median_values_df <- data.frame(
+      group = names(median_values),
+      median = as.numeric(median_values)
+    )
+    
+    # Write all to Excel
+    write_xlsx(
+      list(
+        "Normality Test"        = normality_df,
+        "Kruskal-Wallis Test"   = kruskal_df,
+        "Pairwise p-values"     = pairwise_pvalues_df,
+        "Effect Sizes (r)"      = effect_sizes_df,
+        "Median Values"         = median_values_df,
+        "CLD Labels"            = label_df
+      ),
+      path = excel_path
+    )
+  }
+  
+  # 10. Return results
+  list(
+    normality_test   = normality_sw,
+    kruskal_test     = kw_test,
+    pairwise_pvalues = full_mat,
+    effect_sizes     = effect_size_mat,
+    median_values    = median_values,
+    cld_letters      = cld,
+    label_data       = label_df
+  )
+}
